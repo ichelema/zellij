@@ -21044,11 +21044,66 @@ fn a_collapsed_bar_under_a_stack_is_serialized_as_if_it_were_expanded() {
     assert_eq!(tiled_geoms_as_serialized(&tab), before);
 }
 
+#[test]
+fn a_stack_whose_top_member_is_a_single_row_makes_room_for_a_fixed_pane_that_slid_over_a_collapsed_bar(
+) {
+    // with the last member of the stack expanded, the stack starts with a member of a fixed
+    // single row, though the stack as a whole can be resized
+    let fixed = |size| {
+        let mut pane = TiledPaneLayout::default();
+        pane.split_size = Some(SplitSize::Fixed(size));
+        pane
+    };
+    let mut stack = TiledPaneLayout::default();
+    stack.children_are_stacked = true;
+    let mut expanded = TiledPaneLayout::default();
+    expanded.is_expanded_in_stack = true;
+    stack.children = vec![
+        TiledPaneLayout::default(),
+        TiledPaneLayout::default(),
+        expanded,
+    ];
+    let mut layout = TiledPaneLayout::default();
+    layout.children_split_direction = SplitDirection::Horizontal;
+    layout.children = vec![fixed(1), fixed(2), stack];
+    let mut tab = create_new_tab_with_layout(
+        Size {
+            cols: 121,
+            rows: 20,
+        },
+        layout,
+    );
+    let (bar, fixed_pane) = (PaneId::Terminal(0), PaneId::Terminal(1));
+    assert_eq!(
+        geom_of(&tab, PaneId::Terminal(2)).rows.as_usize(),
+        1,
+        "the top member of the stack should be a single row"
+    );
+    let before = all_tiled_geoms(&tab);
+
+    tab.set_pane_collapsed(bar, true);
+
+    assert_eq!(geom_of(&tab, fixed_pane).y, 0);
+    assert_eq!(tiled_geoms_as_serialized(&tab), before);
+}
+
 /// Panes side by side, or one above the other, each of the fixed size asked for or sharing
 /// what is left over for `None`. Returns them in the order they are laid out in.
 fn tab_with_panes_in_a_line(
     direction: SplitDirection,
     sizes: &[Option<usize>],
+) -> (Tab, Vec<PaneId>) {
+    let sizes: Vec<Option<SplitSize>> = sizes
+        .iter()
+        .map(|size| size.map(SplitSize::Fixed))
+        .collect();
+    tab_with_panes_sized_in_a_line(direction, &sizes)
+}
+
+/// The same, with the size of each pane as the layout would give it.
+fn tab_with_panes_sized_in_a_line(
+    direction: SplitDirection,
+    sizes: &[Option<SplitSize>],
 ) -> (Tab, Vec<PaneId>) {
     let mut layout = TiledPaneLayout::default();
     layout.children_split_direction = direction;
@@ -21056,7 +21111,7 @@ fn tab_with_panes_in_a_line(
         .iter()
         .map(|size| {
             let mut pane = TiledPaneLayout::default();
-            pane.split_size = size.map(SplitSize::Fixed);
+            pane.split_size = *size;
             pane
         })
         .collect();
@@ -21167,6 +21222,157 @@ fn fixed_panes_that_slid_into_a_collapsed_panes_space_are_serialized_in_their_or
         "both fixed panes should have slid into the collapsed pane's space"
     );
     assert_eq!(tiled_geoms_as_serialized(&tab), before);
+}
+
+#[test]
+fn fixed_panes_that_slid_into_a_collapsed_panes_space_between_two_growing_panes_are_serialized_on_their_own_side(
+) {
+    // with a pane that grows on either side, what lies between them slides into the collapsed
+    // pane's space from whichever side it was on, and where it ends up within it does not say
+    // which side that was
+    let fixed = |size| Some(SplitSize::Fixed(size));
+    let percent = |size| Some(SplitSize::Percent(size));
+    for (direction, sizes, collapsed) in [
+        (
+            SplitDirection::Vertical,
+            vec![None, fixed(4), fixed(32), None],
+            2,
+        ),
+        (
+            SplitDirection::Vertical,
+            vec![percent(70), fixed(4), fixed(32), percent(30)],
+            2,
+        ),
+        (
+            SplitDirection::Vertical,
+            vec![percent(30), fixed(4), fixed(32), percent(70)],
+            2,
+        ),
+        (
+            SplitDirection::Vertical,
+            vec![None, fixed(32), fixed(4), None],
+            1,
+        ),
+        (
+            SplitDirection::Vertical,
+            vec![percent(70), fixed(32), fixed(4), percent(30)],
+            1,
+        ),
+        (
+            SplitDirection::Vertical,
+            vec![None, fixed(4), fixed(32), fixed(4), None],
+            2,
+        ),
+        (
+            SplitDirection::Vertical,
+            vec![None, fixed(4), fixed(4), fixed(32), None],
+            3,
+        ),
+        (
+            SplitDirection::Horizontal,
+            vec![None, fixed(1), fixed(5), None],
+            2,
+        ),
+        (
+            SplitDirection::Horizontal,
+            vec![None, fixed(5), fixed(1), None],
+            1,
+        ),
+    ] {
+        let (mut tab, panes) = tab_with_panes_sized_in_a_line(direction, &sizes);
+        let before = all_tiled_geoms(&tab);
+        let space = geom_of(&tab, panes[collapsed]);
+
+        tab.set_pane_collapsed(panes[collapsed], true);
+
+        let slid_into_space = |pane_id: &PaneId| {
+            let geom = geom_of(&tab, *pane_id);
+            match direction {
+                SplitDirection::Vertical => {
+                    space.x <= geom.x
+                        && geom.x + geom.cols.as_usize() <= space.x + space.cols.as_usize()
+                },
+                SplitDirection::Horizontal => {
+                    space.y <= geom.y
+                        && geom.y + geom.rows.as_usize() <= space.y + space.rows.as_usize()
+                },
+            }
+        };
+        assert!(
+            panes.iter().any(|pane_id| *pane_id != panes[collapsed] && slid_into_space(pane_id)),
+            "a fixed pane should have slid into the collapsed pane's space: {sizes:?} with number {collapsed} collapsed"
+        );
+        assert_eq!(
+            tiled_geoms_as_serialized(&tab),
+            before,
+            "{sizes:?} with number {collapsed} collapsed"
+        );
+    }
+}
+
+#[test]
+fn a_fixed_pane_that_slid_into_a_collapsed_panes_space_keeps_its_side_when_the_tab_is_resized() {
+    let (mut tab, columns) =
+        tab_with_panes_in_a_line(SplitDirection::Vertical, &[None, Some(4), Some(32), None]);
+    tab.set_pane_collapsed(columns[2], true);
+
+    tab.resize_whole_tab(Size {
+        cols: 131,
+        rows: 20,
+    })
+    .unwrap();
+    let serialized = tiled_geoms_as_serialized(&tab);
+    tab.set_pane_collapsed(columns[2], false);
+
+    assert_eq!(
+        serialized[&columns[1]].x + 4,
+        serialized[&columns[2]].x,
+        "the strip should be serialized before the collapsed pane"
+    );
+    assert_eq!(serialized, all_tiled_geoms(&tab));
+}
+
+#[test]
+fn a_fixed_pane_that_slid_into_a_collapsed_panes_space_keeps_its_side_when_no_swap_layout_is_applied(
+) {
+    // asking for a swap layout that is not there lets the collapsed pane back in and collapses
+    // it again, without solving the layout in between
+    let (mut tab, columns) =
+        tab_with_panes_in_a_line(SplitDirection::Vertical, &[None, Some(4), Some(32), None]);
+    let before = all_tiled_geoms(&tab);
+    tab.set_pane_collapsed(columns[2], true);
+
+    assert!(!tab.apply_tiled_swap_layout("no such layout").unwrap());
+
+    assert_eq!(tiled_geoms_as_serialized(&tab), before);
+}
+
+#[test]
+fn a_fixed_pane_whose_side_of_a_collapsed_pane_is_not_known_is_serialized_after_it() {
+    // collapsed without the layout being solved with it in place first, so nothing tells
+    // which side of it the strip slid in from: it goes after it, where solving the layout
+    // again from where the panes are puts it, at its own size and clear of the collapsed pane
+    let (mut tab, columns) =
+        tab_with_panes_in_a_line(SplitDirection::Vertical, &[None, Some(4), Some(32), None]);
+    let size = tab.size;
+    tab.tiled_panes.set_pane_collapsed(columns[2], true);
+    tab.tiled_panes.resize(size);
+    let space = geom_of(&tab, columns[2]);
+    let strip = geom_of(&tab, columns[1]);
+    assert!(
+        space.x <= strip.x && strip.x + 4 <= space.x + space.cols.as_usize(),
+        "the strip should have slid into the collapsed pane's columns"
+    );
+
+    let serialized = tiled_geoms_as_serialized(&tab);
+
+    assert_eq!(
+        [0, 1, 2, 3].map(|column| (
+            serialized[&columns[column]].x,
+            serialized[&columns[column]].cols.as_usize()
+        )),
+        [(0, 47), (79, 4), (47, 32), (83, 38)]
+    );
 }
 
 #[test]

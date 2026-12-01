@@ -89,6 +89,10 @@ pub struct TiledPanes {
     active_panes: ActivePanes,
     pane_frame_style: PaneFrameStyle,
     panes_to_hide: PanesToHide,
+    /// Where each pane was the last time the covered panes took part in the layout, clear of
+    /// them. Once they are covered, a pane of a fixed size can slide into their space from
+    /// either side, and this is what says which.
+    places_beside_covered_panes: HashMap<PaneId, PaneGeom>,
     fullscreen_is_active: Option<PaneId>,
     fullscreen_covers_ui: Rc<RefCell<bool>>,
     senders: ThreadSenders,
@@ -141,6 +145,7 @@ impl TiledPanes {
             active_panes: ActivePanes::new(&os_api),
             pane_frame_style,
             panes_to_hide: PanesToHide::default(),
+            places_beside_covered_panes: HashMap::new(),
             fullscreen_is_active: None,
             fullscreen_covers_ui,
             senders,
@@ -2795,6 +2800,7 @@ impl TiledPanes {
     pub fn extract_pane(&mut self, pane_id: PaneId) -> Option<Box<dyn Pane>> {
         self.reset_boundaries();
         self.panes_to_hide.forget(&pane_id);
+        self.places_beside_covered_panes.remove(&pane_id);
         self.panes.remove(&pane_id)
     }
     pub fn remove_pane(&mut self, pane_id: PaneId) -> Option<Box<dyn Pane>> {
@@ -2808,6 +2814,7 @@ impl TiledPanes {
             self.hand_collapsed_pane_constraints_to_neighbors(pane_id);
         }
         self.panes_to_hide.forget(&pane_id);
+        self.places_beside_covered_panes.remove(&pane_id);
         let mut pane_grid = TiledPaneGrid::new(
             &mut self.panes,
             &self.panes_to_hide,
@@ -3154,8 +3161,20 @@ impl TiledPanes {
             .map(|(_, geom)| *geom)
             .chain(stacks.iter().map(|(_, stack_geom)| *stack_geom))
             .collect();
+        let place_of = |pane_id: &PaneId| self.places_beside_covered_panes.get(pane_id).copied();
+        let places: Vec<Option<PaneGeom>> = standalone_panes
+            .iter()
+            .map(|(pane_id, _)| place_of(pane_id))
+            .chain(stacks.iter().map(|(members, _)| {
+                let places: Option<Vec<(PaneId, PaneGeom)>> = members
+                    .iter()
+                    .map(|(pane_id, _)| Some((*pane_id, place_of(pane_id)?)))
+                    .collect();
+                bounding_geom_of_stack(&places?)
+            }))
+            .collect();
         for space in collapsed_spaces {
-            take_neighbors_off_collapsed_space(&mut expanded, space);
+            take_neighbors_off_collapsed_space(&mut expanded, &places, space);
         }
         let (expanded_panes, expanded_stacks) = expanded.split_at(standalone_panes.len());
         for ((pane_id, geom), expanded) in standalone_panes.iter().zip(expanded_panes) {
@@ -3265,6 +3284,23 @@ impl TiledPanes {
             return false;
         }
         self.panes_to_hide.restore_covered(collapsed);
+        // the layout was just solved with them, unless the caller did not get that far: a pane
+        // that is on top of one of them was not placed by that solve
+        let covered_spaces: Vec<PaneGeom> = self
+            .panes_to_hide
+            .covered()
+            .filter_map(|pane_id| self.panes.get(pane_id))
+            .map(|pane| pane.position_and_size())
+            .collect();
+        for (pane_id, pane) in &self.panes {
+            let place = pane.position_and_size();
+            if !covered_spaces
+                .iter()
+                .any(|space| geoms_overlap(&place, space))
+            {
+                self.places_beside_covered_panes.insert(*pane_id, place);
+            }
+        }
         true
     }
     pub fn set_bar_hidden(&mut self, pane_id: PaneId, hidden: bool) -> bool {
@@ -3508,7 +3544,14 @@ pub fn pane_geom_is_inside_viewport(viewport: &Viewport, geom: &PaneGeom) -> boo
 /// fixed size could not grow: the solve slid it towards the space instead, along with
 /// everything between it and the pane that did grow. Those are moved back past the space,
 /// each one pushing the next, until the pane that grew makes room for them.
-fn take_neighbors_off_collapsed_space(geoms: &mut [PaneGeom], space: &PaneGeom) {
+///
+/// `places` goes with `geoms`: where each pane was the last time the collapsed pane took
+/// part in the layout, if that is known.
+fn take_neighbors_off_collapsed_space(
+    geoms: &mut [PaneGeom],
+    places: &[Option<PaneGeom>],
+    space: &PaneGeom,
+) {
     let shrink_off_space = |geoms: &mut [PaneGeom], index: usize, direction| {
         if let Some(shrunk) = shrink_span_off(
             span_along(&geoms[index], direction),
@@ -3519,7 +3562,9 @@ fn take_neighbors_off_collapsed_space(geoms: &mut [PaneGeom], space: &PaneGeom) 
     };
     let mut slid_into_space = vec![];
     for index in 0..geoms.len() {
-        let Some((direction, towards_end)) = way_off_collapsed_space(geoms, index, space) else {
+        let Some((direction, towards_end)) =
+            way_off_collapsed_space(geoms, index, places[index].as_ref(), space)
+        else {
             continue;
         };
         if is_fixed_along(&geoms[index], direction) {
@@ -3551,10 +3596,12 @@ fn take_neighbors_off_collapsed_space(geoms: &mut [PaneGeom], space: &PaneGeom) 
 }
 
 /// Which way a pane gets off a collapsed pane's space, if it is on it at all: along which
-/// direction, and whether towards the end of it.
+/// direction, and whether towards the end of it. `place` is where the pane was the last time
+/// the collapsed pane took part in the layout, if that is known.
 fn way_off_collapsed_space(
     geoms: &[PaneGeom],
     index: usize,
+    place: Option<&PaneGeom>,
     space: &PaneGeom,
 ) -> Option<(SplitDirection, bool)> {
     let geom = &geoms[index];
@@ -3583,12 +3630,32 @@ fn way_off_collapsed_space(
         // beside the space, having taken its columns
         (false, true) => Some((SplitDirection::Horizontal, geom.x >= space.x)),
         // wholly within the space: this pane did not grow over it but slid into it, and
-        // goes back towards the pane that grew in its stead
-        (true, true) => [SplitDirection::Horizontal, SplitDirection::Vertical]
-            .into_iter()
-            .filter(|direction| is_fixed_along(geom, *direction))
-            .flat_map(|direction| [(direction, true), (direction, false)])
-            .find(|(direction, towards_end)| room_is_beyond_space(*direction, *towards_end)),
+        // goes back towards the pane that grew in its stead. Where it is within the space
+        // does not say which side it slid in from when a pane grew on both sides, so it goes
+        // back to the side it was on before, when that is known. Otherwise it goes to the end
+        // first, where solving the layout again from where the panes are puts it
+        (true, true) => {
+            let was_on_that_side = |(direction, towards_end): &(SplitDirection, bool)| {
+                place.is_some_and(|place| {
+                    let (start, end) = span_along(place, *direction);
+                    let (space_start, space_end) = span_along(space, *direction);
+                    if *towards_end {
+                        space_end <= start
+                    } else {
+                        end <= space_start
+                    }
+                })
+            };
+            let mut ways: Vec<(SplitDirection, bool)> =
+                [SplitDirection::Horizontal, SplitDirection::Vertical]
+                    .into_iter()
+                    .filter(|direction| is_fixed_along(geom, *direction))
+                    .flat_map(|direction| [(direction, true), (direction, false)])
+                    .collect();
+            ways.sort_by_key(|way| !was_on_that_side(way));
+            ways.into_iter()
+                .find(|(direction, towards_end)| room_is_beyond_space(*direction, *towards_end))
+        },
         (false, false) => None,
     }
 }
