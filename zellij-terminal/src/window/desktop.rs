@@ -385,6 +385,7 @@ impl Desktop {
                 .most_recent_window()
                 .and_then(|key| self.windows.get(&key))
                 .and_then(|app| app.local_session_name().map(str::to_owned)),
+            version: Some(zellij_utils::consts::VERSION.to_owned()),
         }
     }
 
@@ -396,6 +397,9 @@ impl Desktop {
             Some(hosting) => {
                 hosting.background.start_on_main_thread();
                 let first = hosting.first.take();
+                // An opened file's window replaces the default one.
+                #[cfg(target_os = "macos")]
+                let first = first.filter(|_| !crate::app::desktop::macos_open::opened_any());
                 first.map(|intent| hosting.background.adjust_intent(intent))
             },
             None => None,

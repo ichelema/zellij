@@ -1094,6 +1094,13 @@ fn describe_entry(key: SettingKey) -> SettingInfo {
             "true",
             Everyone,
         ),
+        SettingKey::ShowSetupScreen => info(
+            "Setup screen",
+            "Offer desktop integration when a session starts",
+            Toggle,
+            "true",
+            Everyone,
+        ),
         SettingKey::SupportKittyKeyboardProtocol => info(
             "Kitty keyboard protocol",
             "Use the kitty keyboard protocol when available",
@@ -1124,7 +1131,7 @@ fn describe_entry(key: SettingKey) -> SettingInfo {
         ),
         SettingKey::WebSharing => info(
             "Web sharing",
-            "Whether new sessions can be shared in a browser",
+            "Whether read-only web logins can watch new sessions (full logins reach every session unless disabled)",
             Choice(&["on", "off", "disabled"]),
             "off",
             Everyone,
@@ -1890,7 +1897,7 @@ pub fn placement(key: SettingKey) -> (Category, &'static str) {
     use Category as C;
     use SettingKey::*;
     match key {
-        ShowStartupTips | ShowReleaseNotes => (C::General, "Startup"),
+        ShowStartupTips | ShowReleaseNotes | ShowSetupScreen => (C::General, "Startup"),
         OnQuit | OnForceClose => (C::General, "Quitting"),
         DefaultShell | DefaultCwd | DefaultLayout => (C::General, "Starting points"),
         NestedSessionHandling => (C::General, "Nested sessions"),

@@ -557,6 +557,12 @@ context_menu {
 //
 // show_release_notes false
 
+// Whether to offer the desktop integration setup screen when a new session starts
+// (Requires restart)
+// Default: true
+//
+// show_setup_screen false
+
 // Whether to enable mouse hover effects and pane grouping functionality
 // Default: true
 //
@@ -661,6 +667,7 @@ context_menu {
 // then the most recently used
 // Facts: directory, git_repo, git_branch, git_worktree, hostname, or a custom `fact`
 // A custom fact's command runs in the session's folder with sh -c, or cmd /C on Windows
+// (where variables are written %PROJECT% instead of $PROJECT)
 // fact "project" command="echo $PROJECT" column="project" at="live"
 // script "~/.config/zellij/rank.sh" timeout_ms=300 hide_unlisted=false
 // record "~/.config/zellij/record.sh"

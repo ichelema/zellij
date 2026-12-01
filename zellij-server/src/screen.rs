@@ -41,6 +41,7 @@ use crate::route::NotificationEnd;
 use crate::SharedKeybinds;
 
 mod attention;
+mod event_subscribers;
 mod hidden_bars;
 mod live_view;
 mod mirror;
@@ -1021,6 +1022,14 @@ pub enum ScreenInstruction {
         response_channel: crossbeam::channel::Sender<zellij_utils::attention::SessionAttention>,
     },
     GlobalAttentionUpdate(zellij_utils::attention::GlobalAttention),
+    RemoteAttentionUpdate(
+        Vec<(
+            zellij_utils::remote::RemoteHost,
+            String,
+            zellij_utils::attention::SessionAttention,
+        )>,
+        Vec<String>,
+    ),
     ClientSessionHistory {
         client_id: ClientId,
         history: zellij_utils::session_history::SessionHistory,
@@ -1133,6 +1142,11 @@ pub enum ScreenInstruction {
     NotifyPaneClosedToSubscribers {
         pane_id: zellij_utils::data::PaneId,
     },
+    SubscribeToEvents {
+        client_id: ClientId,
+        filter: zellij_utils::session_events::CliEventFilter,
+    },
+    NotifyEventSubscribers(zellij_utils::session_events::CliEvent),
     MirrorAttach {
         subscriber_id: crate::pane_mirror::MirrorSubscriberId,
         attach: zellij_utils::pane_mirror::MirrorAttach,
@@ -1630,6 +1644,7 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::GetSessionPreview { .. } => ScreenContext::GetSessionPreview,
             ScreenInstruction::GetSessionAttention { .. } => ScreenContext::GetSessionAttention,
             ScreenInstruction::GlobalAttentionUpdate(..) => ScreenContext::GlobalAttentionUpdate,
+            ScreenInstruction::RemoteAttentionUpdate(..) => ScreenContext::RemoteAttentionUpdate,
             ScreenInstruction::ClientSessionHistory { .. }
             | ScreenInstruction::UpdateClientSessionHistory { .. } => {
                 ScreenContext::ClientSessionHistory
@@ -1677,6 +1692,8 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::NotifyPaneClosedToSubscribers { .. } => {
                 ScreenContext::NotifyPaneClosedToSubscribers
             },
+            ScreenInstruction::SubscribeToEvents { .. } => ScreenContext::SubscribeToEvents,
+            ScreenInstruction::NotifyEventSubscribers(..) => ScreenContext::NotifyEventSubscribers,
             ScreenInstruction::MirrorAttach { .. }
             | ScreenInstruction::MirrorInput { .. }
             | ScreenInstruction::MirrorResize { .. }
@@ -2152,6 +2169,7 @@ pub(crate) struct Screen {
     cached_layouts: Vec<LayoutInfo>,
     cached_layout_errors: Vec<LayoutWithError>,
     pane_render_subscribers: HashMap<ClientId, PaneRenderSubscription>,
+    event_subscribers: event_subscribers::EventSubscribers,
     background_plugin_subscriptions: HashMap<(PluginId, ClientId), HashSet<EventType>>,
     last_reported_plugin_tab_indices: HashMap<PluginId, usize>,
     pub(crate) pending_session_card: Option<ClientId>,
@@ -2219,6 +2237,12 @@ pub(crate) struct Screen {
     pub attention: crate::attention::AttentionTracker,
     last_session_attention: Option<zellij_utils::attention::SessionAttention>,
     pub(crate) global_attention: Option<zellij_utils::attention::GlobalAttention>,
+    pub(crate) remote_attention: Vec<(
+        zellij_utils::remote::RemoteHost,
+        String,
+        zellij_utils::attention::SessionAttention,
+    )>,
+    pub(crate) remote_problems: Vec<String>,
     pub(crate) client_session_histories: HashMap<ClientId, attention::ClientSessionHistory>,
     last_session_history_infos:
         HashMap<ClientId, zellij_utils::session_history::SessionHistoryInfo>,
@@ -2537,8 +2561,9 @@ impl Screen {
             cached_layouts: vec![],
             cached_layout_errors: vec![],
             pane_render_subscribers: HashMap::new(),
+            event_subscribers: Default::default(),
             pane_mirrors: Default::default(),
-            mirror_connector: Arc::new(zellij_utils::pane_mirror::LocalSocketConnector),
+            mirror_connector: Arc::new(zellij_utils::remote_mirror::RoutingConnector),
             live_views: Default::default(),
             background_plugin_subscriptions: HashMap::new(),
             last_reported_plugin_tab_indices: HashMap::new(),
@@ -2607,6 +2632,8 @@ impl Screen {
             attention: crate::attention::AttentionTracker::default(),
             last_session_attention: None,
             global_attention: None,
+            remote_attention: vec![],
+            remote_problems: vec![],
             client_session_histories: HashMap::new(),
             last_session_history_infos: HashMap::new(),
             remote_actions: crate::session_link::RemoteActions::default(),
@@ -3090,6 +3117,7 @@ impl Screen {
             .with_context(err_context)?;
         if self.tabs.is_empty() {
             self.active_tab_ids.clear();
+            self.end_event_subscriptions();
             self.bus
                 .senders
                 .send_to_server(ServerInstruction::Render(None))
@@ -3738,8 +3766,12 @@ impl Screen {
                     continue;
                 }
                 if state.delivery_deadline_expired() {
+                    let sideband = structured_render::decode(frame)
+                        .map(|view| view.sideband().to_vec())
+                        .unwrap_or_default();
                     let size = state.size;
                     state.reset_viewport(size);
+                    state.overlay.keep_sideband(&sideband);
                     payloads.remove(&client_id);
                     abandoned.push(client_id);
                     continue;
@@ -3747,6 +3779,7 @@ impl Screen {
                 let view = structured_render::decode(frame)
                     .map_err(|e| anyhow!("{}: {}", err_context, e))?;
                 if !view.shifts().is_empty() {
+                    state.overlay.keep_sideband(view.sideband());
                     payloads.remove(&client_id);
                     abandoned.push(client_id);
                     shifted.push(client_id);
@@ -4901,7 +4934,8 @@ impl Screen {
             .len()
     }
 
-    fn end_session(&self) {
+    fn end_session(&mut self) {
+        self.end_event_subscriptions();
         let _ = self
             .bus
             .senders
@@ -5959,6 +5993,12 @@ impl Screen {
                 }
             }
 
+            if let Some(deadline) = output.synchronized_render_deadline {
+                let _ = self
+                    .bus
+                    .senders
+                    .send_to_background_jobs(BackgroundJob::RenderToClientsAt(deadline));
+            }
             let pane_render_report = output.drain_pane_render_report();
 
             // Subscriber delivery — gated behind is_empty() for zero overhead
@@ -6151,6 +6191,13 @@ impl Screen {
                     tab.render(&mut watcher_output, Some(followed_client_id))
                         .context(err_context)
                         .non_fatal();
+                }
+
+                if let Some(deadline) = watcher_output.synchronized_render_deadline {
+                    let _ = self
+                        .bus
+                        .senders
+                        .send_to_background_jobs(BackgroundJob::RenderToClientsAt(deadline));
                 }
 
                 // Send the rendered output to all watcher clients
@@ -6985,6 +7032,7 @@ impl Screen {
                         mode,
                     ));
         }
+        self.report_client_count_to_remote_service();
         Ok(())
     }
 
@@ -7069,6 +7117,7 @@ impl Screen {
             self.tab_history.remove(&client_id);
         }
         self.connected_clients.borrow_mut().remove(&client_id);
+        self.report_client_count_to_remote_service();
         self.release_kitty_host_state(client_id);
         self.kitty_local_media.borrow_mut().remove(&client_id);
         let removed_kitty_capability = self
@@ -7091,6 +7140,7 @@ impl Screen {
         self.client_display_slots.borrow_mut().remove(&client_id);
         self.release_structured_render_state(client_id);
         self.pane_render_subscribers.remove(&client_id);
+        self.event_subscribers.remove(&client_id);
         self.background_plugin_subscriptions
             .retain(|(_plugin_id, c_id), _subscriptions| c_id != &client_id);
         self.last_forwarded_osc7.remove(&client_id);
@@ -7499,6 +7549,7 @@ impl Screen {
         // generate own session info
         let pane_manifest = self.generate_and_report_pane_state()?;
         let tab_infos = self.generate_and_report_tab_state()?;
+        self.report_to_event_subscribers(&pane_manifest);
 
         // Lazy-load layouts on first call if cache is empty
         // After that, cache is updated by watcher via UpdateAvailableLayouts instruction
@@ -7552,6 +7603,7 @@ impl Screen {
                 .collect(),
             creation_time,
             attention_muted: self.attention.session_is_muted(),
+            web_sharing_disabled: self.web_sharing.sharing_is_disabled(),
         };
         self.bus
             .senders
@@ -8398,6 +8450,7 @@ impl Screen {
         }
         self.report_live_views();
         self.update_mode_hints(client_id);
+        self.report_mode_to_event_subscribers(client_id);
         Ok(())
     }
 
@@ -8799,21 +8852,17 @@ impl Screen {
         &mut self,
         terminal_pane_id: u32,
         completion_tx: Option<NotificationEnd>,
-    ) {
-        let mut found = false;
+    ) -> bool {
         for tab in self.tabs.values_mut() {
             if tab.has_pane_with_pid(&PaneId::Terminal(terminal_pane_id)) {
-                tab.rerun_terminal_pane_with_id(terminal_pane_id, completion_tx);
-                found = true;
-                break;
+                return tab.rerun_terminal_pane_with_id(terminal_pane_id, completion_tx);
             }
         }
-        if !found {
-            log::error!(
-                "Failed to find terminal pane with id: {} to run",
-                terminal_pane_id
-            );
-        }
+        log::error!(
+            "Failed to find terminal pane with id: {} to run",
+            terminal_pane_id
+        );
+        false
     }
     pub fn resize_pane_with_id(&mut self, resize: ResizeStrategy, pane_id: PaneId) {
         let mut resized_tab_id = None;
@@ -9074,26 +9123,42 @@ impl Screen {
         self.render(None)?;
         Ok(())
     }
+    pub fn break_multiple_panes_to_tab_with_id(
+        &mut self,
+        pane_ids: Vec<PaneId>,
+        tab_id: usize,
+        should_change_focus_to_target_tab: bool,
+        client_id: ClientId,
+    ) -> Result<Option<usize>> {
+        match self.get_tab_position_by_id(tab_id) {
+            Some(tab_position) => self.break_multiple_panes_to_tab_with_index(
+                pane_ids,
+                tab_position,
+                should_change_focus_to_target_tab,
+                client_id,
+            ),
+            None => {
+                log::error!("Tab with ID {} not found", tab_id);
+                Ok(None)
+            },
+        }
+    }
+
     pub fn break_multiple_panes_to_tab_with_index(
         &mut self,
         pane_ids: Vec<PaneId>,
         tab_index: usize,
         should_change_focus_to_new_tab: bool,
         client_id: ClientId,
-    ) -> Result<()> {
-        let all_tabs = self.get_tabs_mut();
-        let has_tab_with_index = all_tabs
-            .values()
-            .find(|t| t.position == tab_index)
-            .is_some();
-        if !has_tab_with_index {
+    ) -> Result<Option<usize>> {
+        let Some(target_tab_id) = self.get_tab_id_at_position(tab_index) else {
             log::error!("Cannot find tab with index: {tab_index}");
-            return Ok(());
-        }
+            return Ok(None);
+        };
         let mut extracted_panes = vec![];
         for pane_id in pane_ids {
-            for tab in all_tabs.values_mut() {
-                if tab.position == tab_index {
+            for tab in self.tabs.values_mut() {
+                if tab.id == target_tab_id {
                     continue;
                 }
                 // here we pass None instead of the client_id we have because we do not need to
@@ -9111,9 +9176,9 @@ impl Screen {
         }
         if extracted_panes.is_empty() {
             // nothing to do here...
-            return Ok(());
+            return Ok(Some(target_tab_id));
         }
-        if let Some(new_active_tab) = self.get_indexed_tab_mut(tab_index) {
+        if let Some(new_active_tab) = self.get_tab_by_id_mut(target_tab_id) {
             let tab_size = new_active_tab.size;
             for (_source_tab_id, pane_location, mut pane) in extracted_panes {
                 let pane_id = pane.pid();
@@ -9151,9 +9216,11 @@ impl Screen {
         } else {
             log::error!("Could not find tab with index: {:?}", tab_index);
             self.return_panes_to_their_tabs(extracted_panes);
+            self.log_and_report_session_state()?;
+            return Ok(None);
         }
         self.log_and_report_session_state()?;
-        Ok(())
+        Ok(Some(target_tab_id))
     }
     fn handle_break_pane_result(
         &mut self,
@@ -9369,9 +9436,10 @@ impl Screen {
             }
         }
         if title_changed {
-            self.generate_and_report_pane_state()
-                .map(|_| ())
-                .non_fatal();
+            match self.generate_and_report_pane_state() {
+                Ok(pane_manifest) => self.report_to_event_subscribers(&pane_manifest),
+                Err(e) => Err::<(), _>(e).non_fatal(),
+            }
         }
         if vte_bytes.is_none() {
             self.attention_output(pid);
@@ -9832,7 +9900,7 @@ impl Screen {
             },
         }
     }
-    pub fn toggle_pane_pinned(&mut self, client_id: ClientId) {
+    pub fn toggle_pane_pinned(&mut self, client_id: ClientId) -> Result<()> {
         active_tab_and_connected_client_id!(
             self,
             client_id,
@@ -9840,8 +9908,13 @@ impl Screen {
                 tab.toggle_pane_pinned(client_id);
             }
         );
+        self.render(None)
     }
-    pub fn set_floating_pane_pinned(&mut self, pane_id: PaneId, should_be_pinned: bool) {
+    pub fn set_floating_pane_pinned(
+        &mut self,
+        pane_id: PaneId,
+        should_be_pinned: bool,
+    ) -> Result<()> {
         let mut found = false;
         for tab in self.tabs.values_mut() {
             if tab.has_pane_with_pid(&pane_id) {
@@ -9856,6 +9929,19 @@ impl Screen {
                 pane_id
             );
         }
+        self.render(None)
+    }
+    pub fn toggle_pane_pinned_by_pane_id(&mut self, pane_id: PaneId) -> Result<bool> {
+        let mut found = false;
+        for tab in self.tabs.values_mut() {
+            if tab.has_pane_with_pid(&pane_id) {
+                tab.toggle_pane_pinned_by_pane_id(pane_id);
+                found = true;
+                break;
+            }
+        }
+        self.render(None)?;
+        Ok(found)
     }
     pub fn stack_panes(&mut self, mut pane_ids_to_stack: Vec<PaneId>) -> Option<PaneId> {
         // if successful, returns the pane id of the last pane in the stack
@@ -10414,6 +10500,13 @@ impl Screen {
         active_tab.get_active_pane_id(*client_id)
     }
 
+    fn pane_title(&self, pane_id: PaneId) -> Option<String> {
+        self.tabs
+            .values()
+            .find_map(|tab| tab.get_pane_with_id(pane_id))
+            .map(|pane| pane.current_title())
+    }
+
     fn get_pane_info(&self, pane_id: PaneId) -> Option<PaneInfo> {
         // Search through all tabs to find the pane
         for tab in self.tabs.values() {
@@ -10856,6 +10949,16 @@ fn mark_action_as_failed(completion: &mut Option<NotificationEnd>, error_message
 // The box is here in order to make the
 // NewClient enum smaller
 #[allow(clippy::boxed_local)]
+fn ui_update_needed(result: Result<bool>) -> bool {
+    match result {
+        Ok(should_update_ui) => should_update_ui,
+        Err(e) => {
+            Err::<(), _>(e).non_fatal();
+            false
+        },
+    }
+}
+
 pub(crate) fn screen_thread_main(
     bus: Bus<ScreenInstruction>,
     max_panes: Option<usize>,
@@ -11092,6 +11195,7 @@ pub(crate) fn screen_thread_main(
             .context("failed to receive event on channel")?;
         let screen_context: ScreenContext = (&event).into();
         err_ctx.add_call(ContextType::Screen(screen_context));
+
         // here we start caching resizes, so that we'll send them in bulk at the end of each event
         // when this cache is Dropped, for more information, see the comments in PtyWriter
         let _resize_cache = ResizeCache::new(thread_senders.clone());
@@ -11398,7 +11502,9 @@ pub(crate) fn screen_thread_main(
                                 break;
                             }
                         }
-                        if !found {
+                        if found {
+                            screen.log_and_report_session_state()?;
+                        } else {
                             log::error!(
                                 "Could not find pane with id {:?} to replace",
                                 pane_id_to_replace
@@ -11672,6 +11778,9 @@ pub(crate) fn screen_thread_main(
                     }
                     screen.sync_scroll_mode_on_focus(client_id)?;
                     screen.render(None)?;
+                    if old_pane_id != new_pane_id {
+                        screen.log_and_report_session_state()?;
+                    }
                 }
             },
             ScreenInstruction::FocusPreviousPane(client_id, mut _completion_tx) => {
@@ -12714,16 +12823,25 @@ pub(crate) fn screen_thread_main(
                 _completion_tx, // the action ends here, dropping this will release anything
                                 // waiting for it
             ) => {
-                if screen.undo_rename_of_target_pane(client_id) {
-                    screen.render(None)?;
-                    continue;
+                let renamed_pane_id = screen
+                    .rename_pane_targets
+                    .get(&client_id)
+                    .copied()
+                    .or_else(|| screen.get_active_pane_id(&client_id));
+                let title_before = renamed_pane_id.and_then(|p| screen.pane_title(p));
+                if !screen.undo_rename_of_target_pane(client_id) {
+                    active_tab_and_connected_client_id!(
+                        screen,
+                        client_id,
+                        |tab: &mut Tab, client_id: ClientId| tab
+                            .undo_active_rename_pane(client_id),
+                        ?
+                    );
                 }
-                active_tab_and_connected_client_id!(
-                    screen,
-                    client_id,
-                    |tab: &mut Tab, client_id: ClientId| tab.undo_active_rename_pane(client_id), ?
-                );
                 screen.render(None)?;
+                if renamed_pane_id.and_then(|p| screen.pane_title(p)) != title_before {
+                    screen.log_and_report_session_state()?;
+                }
             },
             ScreenInstruction::ToggleActiveTerminalFullscreen(
                 client_id,
@@ -13336,8 +13454,10 @@ pub(crate) fn screen_thread_main(
             },
             ScreenInstruction::SessionEnding => {
                 screen.end_mirrors_with_the_session();
+                screen.end_event_subscriptions();
             },
             ScreenInstruction::Exit => {
+                screen.end_event_subscriptions();
                 screen.close_all_mirror_subscribers(
                     zellij_utils::data::MirrorClosedReason::SessionEnding,
                 );
@@ -14593,22 +14713,15 @@ pub(crate) fn screen_thread_main(
                 client_id,
                 mut completion_tx,
             } => {
-                // Verify tab exists
-                if screen.get_tab_by_id(tab_id).is_none() {
-                    log::error!("Tab with ID {} not found", tab_id);
-                    // Don't set affected_tab_id, it will remain None to signal failure
-                } else {
-                    // break_multiple_panes_to_tab_with_index uses tab ID
-                    screen.break_multiple_panes_to_tab_with_index(
-                        pane_ids,
-                        tab_id,
-                        should_change_focus_to_target_tab,
-                        client_id,
-                    )?;
-                    // Set affected tab ID (tab_id is the ID here)
+                if let Some(target_tab_id) = screen.break_multiple_panes_to_tab_with_id(
+                    pane_ids,
+                    tab_id,
+                    should_change_focus_to_target_tab,
+                    client_id,
+                )? {
                     completion_tx
                         .as_mut()
-                        .map(|c| c.set_affected_tab_id(tab_id));
+                        .map(|c| c.set_affected_tab_id(target_tab_id));
                     let pane_group = screen.get_client_pane_group(&client_id);
                     if !pane_group.is_empty() {
                         let _ = screen.bus.senders.send_to_background_jobs(
@@ -14751,6 +14864,7 @@ pub(crate) fn screen_thread_main(
                         .collect(),
                     creation_time,
                     attention_muted: screen.attention.session_is_muted(),
+                    web_sharing_disabled: screen.web_sharing.sharing_is_disabled(),
                 };
 
                 let session_layout_metadata = if screen.session_serialization {
@@ -14877,7 +14991,9 @@ pub(crate) fn screen_thread_main(
                 screen.resolve_default_theme_mode().non_fatal();
             },
             ScreenInstruction::RerunCommandPane(terminal_pane_id, completion_tx) => {
-                screen.rerun_command_pane_with_id(terminal_pane_id, completion_tx)
+                if screen.rerun_command_pane_with_id(terminal_pane_id, completion_tx) {
+                    screen.log_and_report_session_state().non_fatal();
+                }
             },
             ScreenInstruction::ResizePaneWithId(resize, pane_id) => {
                 screen.resize_pane_with_id(resize, pane_id)
@@ -14894,27 +15010,36 @@ pub(crate) fn screen_thread_main(
                 screen.render(None)?;
             },
             ScreenInstruction::WriteToPaneId(bytes, pane_id, _completion) => {
+                let mut should_update_ui = false;
                 let all_tabs = screen.get_tabs_mut();
                 for tab in all_tabs.values_mut() {
                     if tab.has_pane_with_pid(&pane_id) {
                         if tab.is_pane_requesting_permissions(pane_id) {
                             break;
                         }
-                        tab.write_to_pane_id(&None, bytes, false, pane_id, None, None)
-                            .non_fatal();
+                        should_update_ui = ui_update_needed(
+                            tab.write_to_pane_id(&None, bytes, false, pane_id, None, None),
+                        );
                         break;
                     }
                 }
                 screen.render(None)?;
+                if should_update_ui {
+                    screen.log_and_report_session_state()?;
+                }
             },
             ScreenInstruction::Paste(bytes, pane_id, client_id, _completion) => {
+                let mut should_update_ui = false;
                 match pane_id {
                     Some(pane_id) => {
                         let all_tabs = screen.get_tabs_mut();
                         for tab in all_tabs.values_mut() {
                             if tab.has_pane_with_pid(&pane_id) {
-                                tab.paste_to_pane_id(bytes, pane_id, _completion)
-                                    .non_fatal();
+                                should_update_ui = ui_update_needed(tab.paste_to_pane_id(
+                                    bytes,
+                                    pane_id,
+                                    _completion,
+                                ));
                                 break;
                             }
                         }
@@ -14925,13 +15050,19 @@ pub(crate) fn screen_thread_main(
                             screen,
                             client_id,
                             |tab: &mut Tab, _client_id: ClientId| {
-                                tab.paste_to_active_terminal(bytes, client_id, _completion)
-                                    .non_fatal();
+                                should_update_ui = ui_update_needed(tab.paste_to_active_terminal(
+                                    bytes,
+                                    client_id,
+                                    _completion,
+                                ));
                             }
                         );
                     },
                 }
                 screen.render(None)?;
+                if should_update_ui {
+                    screen.log_and_report_session_state()?;
+                }
             },
             ScreenInstruction::SetPaneColor(pane_id, fg, bg, _completion) => {
                 let all_tabs = screen.get_tabs_mut();
@@ -14950,25 +15081,29 @@ pub(crate) fn screen_thread_main(
                 pane_id,
                 _completion,
             ) => {
+                let mut should_update_ui = false;
                 let all_tabs = screen.get_tabs_mut();
                 for tab in all_tabs.values_mut() {
                     if tab.has_pane_with_pid(&pane_id) {
                         if tab.is_pane_requesting_permissions(pane_id) {
                             break;
                         }
-                        tab.write_to_pane_id(
+                        let write_result = tab.write_to_pane_id(
                             &key_with_modifier,
                             bytes,
                             is_kitty,
                             pane_id,
                             None, // client_id not needed for targeted write
                             None, // completion handled by instruction
-                        )
-                        .non_fatal();
+                        );
+                        should_update_ui = ui_update_needed(write_result);
                         break;
                     }
                 }
                 screen.render(None)?;
+                if should_update_ui {
+                    screen.log_and_report_session_state()?;
+                }
             },
             ScreenInstruction::CopyTextToClipboard(text, plugin_id) => {
                 let plugin_pane_id = PaneId::Plugin(plugin_id);
@@ -15136,14 +15271,19 @@ pub(crate) fn screen_thread_main(
                 screen.render(None)?;
             },
             ScreenInstruction::TogglePaneIdFullscreen(pane_id) => {
+                let mut found = false;
                 let all_tabs = screen.get_tabs_mut();
                 for tab in all_tabs.values_mut() {
                     if tab.has_pane_with_pid(&pane_id) {
                         tab.toggle_pane_fullscreen(pane_id);
+                        found = true;
                         break;
                     }
                 }
                 screen.render(None)?;
+                if found {
+                    screen.log_and_report_session_state()?;
+                }
             },
             ScreenInstruction::SetMobileRenderPreferences {
                 client_id,
@@ -15154,25 +15294,35 @@ pub(crate) fn screen_thread_main(
                 screen.log_and_report_session_state()?;
             },
             ScreenInstruction::TogglePaneEmbedOrEjectForPaneId(pane_id) => {
+                let mut found = false;
                 let all_tabs = screen.get_tabs_mut();
                 for tab in all_tabs.values_mut() {
                     if tab.has_pane_with_pid(&pane_id) {
                         tab.toggle_pane_embed_or_floating_for_pane_id(pane_id, None)
                             .non_fatal();
+                        found = true;
                         break;
                     }
                 }
                 screen.render(None)?;
+                if found {
+                    screen.log_and_report_session_state()?;
+                }
             },
             ScreenInstruction::MovePaneBetweenLayersForPaneId(pane_id, client_id) => {
+                let mut found = false;
                 let all_tabs = screen.get_tabs_mut();
                 for tab in all_tabs.values_mut() {
                     if tab.has_pane_with_pid(&pane_id) {
                         tab.move_pane_between_layers(pane_id, client_id).non_fatal();
+                        found = true;
                         break;
                     }
                 }
                 screen.render(None)?;
+                if found {
+                    screen.log_and_report_session_state()?;
+                }
             },
             ScreenInstruction::CloseTabWithIndex(tab_index) => {
                 // tab_index here means display position (0-based) per API convention
@@ -15232,17 +15382,16 @@ pub(crate) fn screen_thread_main(
                 client_id,
                 mut completion_tx,
             } => {
-                // tab_index is the target tab ID
-                screen.break_multiple_panes_to_tab_with_index(
+                if let Some(target_tab_id) = screen.break_multiple_panes_to_tab_with_index(
                     pane_ids,
                     tab_index,
                     should_change_focus_to_new_tab,
                     client_id,
-                )?;
-                // Set affected tab ID (tab_index is the ID here)
-                completion_tx
-                    .as_mut()
-                    .map(|c| c.set_affected_tab_id(tab_index));
+                )? {
+                    completion_tx
+                        .as_mut()
+                        .map(|c| c.set_affected_tab_id(target_tab_id));
+                }
                 let pane_group = screen.get_client_pane_group(&client_id);
                 if !pane_group.is_empty() {
                     let _ = screen.bus.senders.send_to_background_jobs(
@@ -15259,10 +15408,10 @@ pub(crate) fn screen_thread_main(
                 _completion_tx, // the action ends here, dropping this will release anything
                                 // waiting for it
             ) => {
-                screen.toggle_pane_pinned(client_id);
+                screen.toggle_pane_pinned(client_id)?;
             },
             ScreenInstruction::SetFloatingPanePinned(pane_id, should_be_pinned) => {
-                screen.set_floating_pane_pinned(pane_id, should_be_pinned);
+                screen.set_floating_pane_pinned(pane_id, should_be_pinned)?;
             },
             ScreenInstruction::StackPanes(
                 pane_ids_to_stack,
@@ -15283,6 +15432,7 @@ pub(crate) fn screen_thread_main(
                         );
                     }
                     screen.clear_pane_group(&client_id);
+                    screen.log_and_report_session_state().non_fatal();
                 }
             },
             ScreenInstruction::ChangeFloatingPanesCoordinates(
@@ -15574,6 +15724,10 @@ pub(crate) fn screen_thread_main(
             ScreenInstruction::GlobalAttentionUpdate(global) => {
                 screen.set_global_attention(global);
             },
+            ScreenInstruction::RemoteAttentionUpdate(remote, problems) => {
+                screen.remote_problems = problems;
+                screen.set_remote_attention(remote);
+            },
             ScreenInstruction::ClientSessionHistory {
                 client_id,
                 history,
@@ -15586,7 +15740,9 @@ pub(crate) fn screen_thread_main(
                 screen.update_client_session_history(client_id, history);
             },
             ScreenInstruction::GoToNextAttention(client_id, mut completion) => {
-                if !screen.go_to_next_attention(client_id) {
+                if screen.go_to_next_attention(client_id) {
+                    screen.log_and_report_session_state().non_fatal();
+                } else {
                     completion.as_mut().map(|c| {
                         c.set_error_message("Nothing needs attention".to_owned());
                         c.set_exit_status(2)
@@ -15867,6 +16023,12 @@ pub(crate) fn screen_thread_main(
             },
             ScreenInstruction::NotifyPaneClosedToSubscribers { pane_id } => {
                 screen.notify_pane_closed_to_subscribers(pane_id);
+            },
+            ScreenInstruction::SubscribeToEvents { client_id, filter } => {
+                screen.subscribe_to_events(client_id, filter);
+            },
+            ScreenInstruction::NotifyEventSubscribers(event) => {
+                screen.notify_event_subscribers(event);
             },
             ScreenInstruction::MirrorAttach {
                 subscriber_id,
@@ -16336,6 +16498,7 @@ pub(crate) fn screen_thread_main(
                 screen.log_and_report_session_state()?;
             },
             ScreenInstruction::UndoRenamePaneWithPaneId(pane_id, mut _completion_tx) => {
+                let title_before = screen.pane_title(pane_id);
                 let all_tabs = screen.get_tabs_mut();
                 let mut found = false;
                 for tab in all_tabs.values_mut() {
@@ -16353,18 +16516,12 @@ pub(crate) fn screen_thread_main(
                     }
                 }
                 screen.render(None)?;
+                if found && screen.pane_title(pane_id) != title_before {
+                    screen.log_and_report_session_state()?;
+                }
             },
             ScreenInstruction::TogglePanePinnedWithPaneId(pane_id, mut _completion_tx) => {
-                let all_tabs = screen.get_tabs_mut();
-                let mut found = false;
-                for tab in all_tabs.values_mut() {
-                    if tab.has_pane_with_pid(&pane_id) {
-                        tab.toggle_pane_pinned_by_pane_id(pane_id);
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
+                if !screen.toggle_pane_pinned_by_pane_id(pane_id)? {
                     log::error!("Pane with id {:?} not found", pane_id);
                     if let Some(ref mut c) = _completion_tx {
                         c.set_exit_status(1);

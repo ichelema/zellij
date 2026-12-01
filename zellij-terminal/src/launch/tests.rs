@@ -512,6 +512,7 @@ fn the_panel_session_is_locked_quiet_frameless_and_never_saved() {
             mouse_mode: Some(true),
             ..Default::default()
         },
+        rereads_config: false,
         capabilities: capabilities(),
     };
     let options = dialer.panel_options();
@@ -583,8 +584,39 @@ fn dialer() -> Dialer {
     Dialer {
         opts: CliArgs::default(),
         config_options: SessionOptions::default(),
+        rereads_config: false,
         capabilities: capabilities(),
     }
+}
+
+#[test]
+fn new_sessions_take_the_config_file_as_it_is_now() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("config.kdl");
+    std::fs::write(&path, "theme \"dracula\"\n").unwrap();
+    let dialer = Dialer {
+        opts: CliArgs {
+            config: Some(path.clone()),
+            config_dir: Some(dir.path().to_path_buf()),
+            ..CliArgs::default()
+        },
+        config_options: SessionOptions {
+            theme: Some("stale".to_owned()),
+            ..SessionOptions::default()
+        },
+        rereads_config: true,
+        capabilities: capabilities(),
+    };
+    assert_eq!(
+        dialer.options_for(&OpenWindowRequest::default()).theme,
+        Some("dracula".to_owned())
+    );
+    std::fs::write(&path, "theme \"nord\"\n").unwrap();
+    let request = OpenWindowRequest::default();
+    assert_eq!(dialer.options_for(&request).theme, Some("nord".to_owned()));
+    assert_eq!(dialer.panel_options().theme, Some("nord".to_owned()));
+    std::fs::write(&path, "theme {\n").unwrap();
+    assert_eq!(dialer.options_for(&request).theme, Some("stale".to_owned()));
 }
 
 #[test]
@@ -648,6 +680,40 @@ fn a_window_request_with_session_options_resolves_with_them() {
             .options_for(&OpenWindowRequest::default())
             .pane_frames,
         None
+    );
+}
+
+#[test]
+fn a_frame_style_in_the_request_wins_over_pane_frames_off_in_the_config() {
+    use zellij_utils::input::options::PaneFrameStyle;
+    let config_file = SessionOptions {
+        pane_frames: Some(false),
+        ..SessionOptions::default()
+    };
+    let mut dialer = dialer();
+    dialer.config_options = config_file.clone();
+    // As on the server, which merges the client's options over the config file.
+    let on_the_server = |request: &OpenWindowRequest| {
+        PaneFrameStyle::from_options(&config_file.merge(dialer.options_for(request)))
+    };
+    for style in [
+        PaneFrameStyle::Full,
+        PaneFrameStyle::Titles,
+        PaneFrameStyle::None,
+    ] {
+        let request = OpenWindowRequest {
+            options: Some(SessionOptions {
+                pane_frame_style: Some(style),
+                ..SessionOptions::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(on_the_server(&request), style);
+    }
+    assert_eq!(
+        on_the_server(&OpenWindowRequest::default()),
+        PaneFrameStyle::None,
+        "without a style in the request, the config's choice stands"
     );
 }
 

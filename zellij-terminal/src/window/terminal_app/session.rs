@@ -45,6 +45,9 @@ impl App {
                 self.stop_momentum();
                 report!("dropping a frame the viewport has moved past: {}", error);
                 self.acknowledge(seq);
+                self.copy();
+                self.retitle();
+                self.attend();
                 return;
             },
             Err(FrameError::Undecodable(e)) => {
@@ -190,8 +193,14 @@ impl App {
             return Followed::HandedOver(handover_to(window, target));
         }
         let geometry = self.geometry.get();
+        let way_back = if target.remote_url.is_some() {
+            target.way_back().or_else(|| self.way_back.clone())
+        } else {
+            None
+        };
         match session.reconnect(&target, geometry) {
             Ok(connection) => {
+                self.way_back = way_back;
                 let session_name = connection.session_name.clone();
                 self.remote_session = connection.remote;
                 self.sender = Some(connection.sender.clone());
@@ -267,6 +276,11 @@ impl App {
     pub(in crate::window) fn session_ended(&mut self, ending: Ending) -> bool {
         if let Ending::Switched(to) = ending {
             return self.follow(Some(to), None) == Followed::Ended;
+        }
+        if !self.leaving {
+            if let Some(way_back) = self.way_back.take() {
+                return self.follow(Some(way_back), None) == Followed::Ended;
+            }
         }
         self.stop_momentum();
         if let Some(session) = self.session.as_mut() {
