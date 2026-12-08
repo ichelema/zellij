@@ -93,6 +93,7 @@ pub struct TiledPanes {
     /// them. Once they are covered, a pane of a fixed size can slide into their space from
     /// either side, and this is what says which.
     places_beside_covered_panes: HashMap<PaneId, PaneGeom>,
+    places_without_collapsed_panes: PlacesWithoutCollapsedPanes,
     fullscreen_is_active: Option<PaneId>,
     fullscreen_covers_ui: Rc<RefCell<bool>>,
     senders: ThreadSenders,
@@ -146,6 +147,7 @@ impl TiledPanes {
             pane_frame_style,
             panes_to_hide: PanesToHide::default(),
             places_beside_covered_panes: HashMap::new(),
+            places_without_collapsed_panes: PlacesWithoutCollapsedPanes::default(),
             fullscreen_is_active: None,
             fullscreen_covers_ui,
             senders,
@@ -3192,6 +3194,50 @@ impl TiledPanes {
         }
         geoms
     }
+    /// Where `off_their_space` puts each pane that is not collapsed, for the panes it moves.
+    /// A stack is moved as the one pane it is in the layout.
+    fn geoms_moved_off_collapsed_panes(
+        &self,
+        is_collapsed: impl Fn(&PaneId) -> bool,
+        off_their_space: impl Fn(PaneGeom) -> PaneGeom,
+    ) -> HashMap<PaneId, PaneGeom> {
+        let mut geoms: HashMap<PaneId, PaneGeom> = HashMap::new();
+        let mut stacks: BTreeMap<usize, Vec<(PaneId, PaneGeom)>> = BTreeMap::new();
+        let mut standalone_panes = vec![];
+        for (pane_id, pane) in &self.panes {
+            if is_collapsed(pane_id) {
+                continue;
+            }
+            let geom = pane.position_and_size();
+            match geom.stacked {
+                Some(stack_id) => stacks
+                    .entry(stack_id)
+                    .or_insert_with(Vec::new)
+                    .push((*pane_id, geom)),
+                None => standalone_panes.push((*pane_id, geom)),
+            }
+        }
+        for (pane_id, geom) in standalone_panes {
+            let expanded = off_their_space(geom);
+            if expanded != geom {
+                geoms.insert(pane_id, expanded);
+            }
+        }
+        for (_stack_id, mut members) in stacks {
+            members.sort_by_key(|(_, geom)| geom.y);
+            let Some(stack_geom) = bounding_geom_of_stack(&members) else {
+                continue;
+            };
+            let expanded = off_their_space(stack_geom);
+            if expanded == stack_geom {
+                continue;
+            }
+            for (pane_id, geom) in fit_stack_members_into(&members, expanded) {
+                geoms.insert(pane_id, geom);
+            }
+        }
+        geoms
+    }
     fn hand_collapsed_pane_constraints_to_neighbors(&mut self, pane_id: PaneId) {
         let Some(space) = self
             .panes
@@ -3270,14 +3316,45 @@ impl TiledPanes {
     /// Paired with `restore_collapsed_panes`. Nesting is safe: the inner call finds nothing
     /// left to take and restores nothing.
     pub fn take_collapsed_panes(&mut self) -> CoveredPanes {
+        self.make_room_for_collapsed_panes();
         self.panes_to_hide.take_covered()
     }
-    /// Put back what `take_collapsed_panes` took, and say whether there was anything to put
-    /// back. The caller solves again when there was, so the neighbors reclaim the space.
+    /// Put the other panes back where they sit with the collapsed panes taking part, going by
+    /// how the layout was left the last time those were collapsed.
+    ///
+    /// A collapsed pane still describes that layout, but the others have since been solved
+    /// without it: grown over its space, or slid onto it if they are of a fixed size. Solved
+    /// together as they are, the collapsed pane would be placed by which of the panes on its
+    /// space happen to start before it, eg. between the two panes its neighbor was split
+    /// into, rather than back on the edge it left.
+    fn make_room_for_collapsed_panes(&mut self) {
+        let PlacesWithoutCollapsedPanes { collapsed, places } =
+            std::mem::take(&mut self.places_without_collapsed_panes);
+        if !collapsed
+            .iter()
+            .any(|pane_id| self.panes.contains_key(pane_id))
+        {
+            return;
+        }
+        let geoms = self.geoms_moved_off_collapsed_panes(
+            |pane_id| collapsed.contains(pane_id),
+            |geom| place_with_collapsed_panes(geom, &places),
+        );
+        for (pane_id, geom) in geoms {
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                pane.set_geom(geom);
+            }
+        }
+    }
+    /// Put back what `take_collapsed_panes` took and solve again without them at `size`, so
+    /// the neighbors reclaim the space. Says whether there was anything to put back.
+    ///
+    /// Where the other panes were before and after that solve is kept, for
+    /// `take_collapsed_panes` to undo it.
     ///
     /// A pane that closed while the set was taken out was never forgotten by `panes_to_hide`,
     /// so anything that is no longer here is dropped on the way in.
-    pub fn restore_collapsed_panes(&mut self, mut collapsed: CoveredPanes) -> bool {
+    pub fn restore_collapsed_panes(&mut self, mut collapsed: CoveredPanes, size: Size) -> bool {
         let panes = &self.panes;
         collapsed.retain(|pane_id| panes.contains_key(pane_id));
         if collapsed.is_empty() {
@@ -3301,6 +3378,23 @@ impl TiledPanes {
                 self.places_beside_covered_panes.insert(*pane_id, place);
             }
         }
+        let places_with_them: Vec<(PaneId, PaneGeom)> = self
+            .panes
+            .iter()
+            .filter(|(pane_id, _)| !self.panes_to_hide.is_covered(pane_id))
+            .map(|(pane_id, pane)| (*pane_id, pane.position_and_size()))
+            .collect();
+        self.resize(size);
+        self.places_without_collapsed_panes = PlacesWithoutCollapsedPanes {
+            collapsed: self.panes_to_hide.covered().copied().collect(),
+            places: places_with_them
+                .into_iter()
+                .filter_map(|(pane_id, with_them)| {
+                    let without_them = self.panes.get(&pane_id)?.position_and_size();
+                    Some((with_them, without_them))
+                })
+                .collect(),
+        };
         true
     }
     pub fn set_bar_hidden(&mut self, pane_id: PaneId, hidden: bool) -> bool {
@@ -3535,6 +3629,63 @@ pub fn pane_geom_is_inside_viewport(viewport: &Viewport, geom: &PaneGeom) -> boo
         && geom.y + geom.rows.as_usize() <= viewport.y + viewport.rows
         && geom.x >= viewport.x
         && geom.x + geom.cols.as_usize() <= viewport.x + viewport.cols
+}
+
+/// How the layout was left the last time panes were collapsed over it: which panes were left
+/// out of it, and where each of the others was with them taking part and without them.
+#[derive(Default)]
+struct PlacesWithoutCollapsedPanes {
+    collapsed: HashSet<PaneId>,
+    places: Vec<(PaneGeom, PaneGeom)>,
+}
+
+/// Where `geom`, a place in the layout as it is without the collapsed panes, is in the layout
+/// with them taking part. `places` is where each pane was in the one and in the other.
+///
+/// Without the collapsed panes each of the others covers the place it had with them, grown or
+/// moved, so every place inside it maps back onto that one. This goes by where a pane is and
+/// not by which pane it is, so it holds for panes that were split, closed or resized since.
+fn place_with_collapsed_panes(geom: PaneGeom, places: &[(PaneGeom, PaneGeom)]) -> PaneGeom {
+    let end_x = geom.x + geom.cols.as_usize();
+    let end_y = geom.y + geom.rows.as_usize();
+    // the edges of `geom` that meet at `(edge_x, edge_y)`, moved the way the cell at `(x, y)`,
+    // which is the one inside that corner, was moved. Rounded up, so that a pane that starts
+    // after another still does: the two halves of a pane that was just split are one cell
+    // apart until the layout is solved
+    let corner_with_them = |x: usize, y: usize, edge_x: usize, edge_y: usize| {
+        places.iter().find_map(|(with_them, without_them)| {
+            let columns = without_them.x..without_them.x + without_them.cols.as_usize();
+            let rows = without_them.y..without_them.y + without_them.rows.as_usize();
+            if !columns.contains(&x) || !rows.contains(&y) {
+                return None;
+            }
+            let x_with_them =
+                ((edge_x - columns.start) * with_them.cols.as_usize()).div_ceil(columns.len());
+            let y_with_them =
+                ((edge_y - rows.start) * with_them.rows.as_usize()).div_ceil(rows.len());
+            Some((with_them.x + x_with_them, with_them.y + y_with_them))
+        })
+    };
+    let (Some((x, y)), Some((end_x, end_y))) = (
+        corner_with_them(geom.x, geom.y, geom.x, geom.y),
+        corner_with_them(
+            end_x.saturating_sub(1),
+            end_y.saturating_sub(1),
+            end_x,
+            end_y,
+        ),
+    ) else {
+        return geom;
+    };
+    if end_x <= x || end_y <= y {
+        return geom;
+    }
+    let mut placed = geom;
+    placed.x = x;
+    placed.y = y;
+    placed.cols.set_inner(end_x - x);
+    placed.rows.set_inner(end_y - y);
+    placed
 }
 
 /// Takes the panes that hold a collapsed pane's space off it again, so that they are where
