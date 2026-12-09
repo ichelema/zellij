@@ -1975,6 +1975,94 @@ fn kitty_diff_move_remove_free_retransmit() {
 }
 
 #[test]
+fn kitty_replaced_image_is_deleted_after_its_replacement_is_placed() {
+    let parts = create_test_kitty_parts();
+    let old_internal = store_test_kitty_image(&parts.0, 30, 40);
+    run_kitty_frame(&parts, vec![kitty_chunk(old_internal, 1, 0, 0)], None);
+
+    parts.0.borrow_mut().free(old_internal);
+    let new_internal = store_test_kitty_image(&parts.0, 30, 40);
+    let frame = run_kitty_frame(&parts, vec![kitty_chunk(new_internal, 2, 0, 0)], None);
+
+    let placed = frame
+        .find("\u{1b}_Ga=p,q=2,i=2000000001,")
+        .expect("the replacement must be placed");
+    let deleted = frame
+        .find("\u{1b}_Ga=d,q=2,d=I,i=2000000000\u{1b}\\")
+        .expect("the replaced image must be deleted");
+    assert!(
+        placed < deleted,
+        "the host must keep the replaced image while its replacement uploads, got {:?}",
+        frame
+    );
+    assert!(
+        !frame.contains("\u{1b}_Ga=d,q=2,d=i,"),
+        "the placement of the replaced image must go with its image, got {:?}",
+        frame
+    );
+}
+
+#[test]
+fn kitty_freed_image_stays_on_the_host_until_its_pane_renders() {
+    let parts = create_test_kitty_parts();
+    let visible_panes: HashSet<PaneId> = [PaneId::Terminal(1)].into_iter().collect();
+    let old_internal = store_test_kitty_image(&parts.0, 30, 40);
+    run_kitty_frame_for_panes(
+        &parts,
+        vec![(
+            PaneId::Terminal(1),
+            vec![kitty_chunk(old_internal, 1, 0, 0)],
+        )],
+        visible_panes.clone(),
+    );
+
+    // the pane replaced its image, but does not render: it is inside a synchronized update
+    parts.0.borrow_mut().free(old_internal);
+    let new_internal = store_test_kitty_image(&parts.0, 30, 40);
+    let frame_without_the_pane = run_kitty_frame_for_panes(&parts, vec![], visible_panes.clone());
+    assert!(
+        !frame_without_the_pane.contains("a=d"),
+        "the image must stay until its replacement can be placed, got {:?}",
+        frame_without_the_pane
+    );
+
+    let frame_with_the_pane = run_kitty_frame_for_panes(
+        &parts,
+        vec![(
+            PaneId::Terminal(1),
+            vec![kitty_chunk(new_internal, 2, 0, 0)],
+        )],
+        visible_panes,
+    );
+    let placed = frame_with_the_pane
+        .find("\u{1b}_Ga=p,q=2,i=2000000001,")
+        .expect("the replacement must be placed");
+    let deleted = frame_with_the_pane
+        .find("\u{1b}_Ga=d,q=2,d=I,i=2000000000\u{1b}\\")
+        .expect("the replaced image must be deleted");
+    assert!(placed < deleted, "got {:?}", frame_with_the_pane);
+}
+
+#[test]
+fn kitty_freed_image_of_a_pane_that_left_the_screen_is_deleted_at_once() {
+    let parts = create_test_kitty_parts();
+    let internal = store_test_kitty_image(&parts.0, 30, 40);
+    run_kitty_frame_for_panes(
+        &parts,
+        vec![(PaneId::Terminal(1), vec![kitty_chunk(internal, 1, 0, 0)])],
+        [PaneId::Terminal(1)].into_iter().collect(),
+    );
+
+    parts.0.borrow_mut().free(internal);
+    let frame = run_kitty_frame_for_panes(&parts, vec![], HashSet::new());
+    assert!(
+        frame.contains("\u{1b}_Ga=d,q=2,d=I,i=2000000000\u{1b}\\"),
+        "no pane will replace the image, got {:?}",
+        frame
+    );
+}
+
+#[test]
 fn kitty_placements_of_pane_dropped_from_visible_set_are_deleted() {
     let parts = create_test_kitty_parts();
     let internal = store_test_kitty_image(&parts.0, 30, 40);

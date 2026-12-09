@@ -311,6 +311,48 @@ fn residency_record(
     }
 }
 
+/// Takes the host images whose data left the store and that can be deleted in this frame, in
+/// host id order. The caller deletes them after the placements of the frame.
+///
+/// Deleting a host image also removes its placements, and the image that replaces it only
+/// reaches the host when its pane renders. A pane that is on screen but does not render in this
+/// frame (e.g. inside a synchronized update) therefore keeps its image on the host: what is
+/// below the image would otherwise show until that pane renders.
+fn take_deletable_freed_images(
+    host_state: &mut HostKittyState,
+    kitty_image_store: &KittyImageStore,
+    rendered_panes: &HashSet<PaneId>,
+    visible_panes: Option<&HashSet<PaneId>>,
+) -> Vec<u32> {
+    let mut freed: Vec<((InternalImageId, Option<ScaledImageKey>), u32)> = host_state
+        .transmitted
+        .iter()
+        .filter(|(image_key, _)| match image_key.1 {
+            Some(key) => kitty_image_store.scaled_variant(image_key.0, key).is_none(),
+            None => kitty_image_store.get(image_key.0).is_none(),
+        })
+        .filter(|(image_key, _)| {
+            !host_state.live_placements.iter().any(|(key, record)| {
+                record.image_key == **image_key
+                    && !rendered_panes.contains(&key.pane_id)
+                    && visible_panes.is_some_and(|visible| visible.contains(&key.pane_id))
+            })
+        })
+        .map(|(image_key, host_id)| (*image_key, *host_id))
+        .collect();
+    freed.sort_by_key(|(_, host_id)| *host_id);
+    let mut host_ids = Vec::with_capacity(freed.len());
+    for (image_key, host_id) in freed {
+        host_state.transmitted.remove(&image_key);
+        host_state.release_media_for_image(&image_key);
+        host_state
+            .live_placements
+            .retain(|_, record| record.image_key != image_key);
+        host_ids.push(host_id);
+    }
+    host_ids
+}
+
 fn flatten_kitty_frame(kitty_input: KittyFrameInput, out: &mut Vec<GraphicsRecord>) {
     let KittyFrameInput {
         mut chunks_by_pane,
@@ -332,24 +374,12 @@ fn flatten_kitty_frame(kitty_input: KittyFrameInput, out: &mut Vec<GraphicsRecor
         out.push(GraphicsRecord::Clear);
     }
 
-    let mut freed: Vec<((InternalImageId, Option<ScaledImageKey>), u32)> = host_state
-        .transmitted
-        .iter()
-        .filter(|(image_key, _)| match image_key.1 {
-            Some(key) => kitty_image_store.scaled_variant(image_key.0, key).is_none(),
-            None => kitty_image_store.get(image_key.0).is_none(),
-        })
-        .map(|(image_key, host_id)| (*image_key, *host_id))
-        .collect();
-    freed.sort_by_key(|(_, host_id)| *host_id);
-    for (image_key, host_id) in freed {
-        out.push(GraphicsRecord::DeleteImage { id: host_id as u64 });
-        host_state.transmitted.remove(&image_key);
-        host_state.release_media_for_image(&image_key);
-        host_state
-            .live_placements
-            .retain(|_, record| record.image_key != image_key);
-    }
+    let freed_host_images = take_deletable_freed_images(
+        host_state,
+        kitty_image_store,
+        &rendered_panes,
+        visible_panes,
+    );
 
     if let Some(visible_panes) = visible_panes {
         let mut to_delete: Vec<(KittyChunkKey, u32, u32)> = host_state
@@ -493,6 +523,10 @@ fn flatten_kitty_frame(kitty_input: KittyFrameInput, out: &mut Vec<GraphicsRecor
                 },
             );
         }
+    }
+    // Last: the host keeps showing a replaced image until its replacement is placed.
+    for host_id in freed_host_images {
+        out.push(GraphicsRecord::DeleteImage { id: host_id as u64 });
     }
 }
 
@@ -1313,24 +1347,12 @@ fn serialize_kitty_frame(kitty_input: KittyFrameInput) -> Result<String> {
         }
         host_state.transmitted.clear();
     }
-    let mut freed: Vec<((InternalImageId, Option<ScaledImageKey>), u32)> = host_state
-        .transmitted
-        .iter()
-        .filter(|(image_key, _)| match image_key.1 {
-            Some(key) => kitty_image_store.scaled_variant(image_key.0, key).is_none(),
-            None => kitty_image_store.get(image_key.0).is_none(),
-        })
-        .map(|(image_key, host_id)| (*image_key, *host_id))
-        .collect();
-    freed.sort_by_key(|(_, host_id)| *host_id);
-    for (image_key, host_id) in freed {
-        write!(out, "\u{1b}_Ga=d,q=2,d=I,i={}\u{1b}\\", host_id).context(err_context)?;
-        host_state.transmitted.remove(&image_key);
-        host_state.release_media_for_image(&image_key);
-        host_state
-            .live_placements
-            .retain(|_, record| record.image_key != image_key);
-    }
+    let freed_host_images = take_deletable_freed_images(
+        host_state,
+        kitty_image_store,
+        &rendered_panes,
+        visible_panes,
+    );
     if let Some(visible_panes) = visible_panes {
         let mut to_delete: Vec<(KittyChunkKey, u32, u32)> = host_state
             .live_placements
@@ -1501,6 +1523,10 @@ fn serialize_kitty_frame(kitty_input: KittyFrameInput) -> Result<String> {
                 },
             );
         }
+    }
+    // Last: the host keeps showing a replaced image until its replacement is placed.
+    for host_id in freed_host_images {
+        write!(out, "\u{1b}_Ga=d,q=2,d=I,i={}\u{1b}\\", host_id).context(err_context)?;
     }
     Ok(out)
 }
