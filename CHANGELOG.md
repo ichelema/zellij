@@ -29,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 * fix: pane boundaries next to a borderless plugin when pane frames are off (https://github.com/zellij-org/zellij/pull/5874)
 * fix: a tab where a fixed-size pane slid over a collapsed pane being serialized without its panes, or with the fixed-size pane shrunk (https://github.com/zellij-org/zellij/pull/6046)
 * fix: a collapsed pane coming back between other panes after a split, a new pane or a closed pane (https://github.com/zellij-org/zellij/pull/6102)
+* fix(kitty-graphics): don't rescale an image placed at its own size, and don't leave a placement behind when its host image changes (https://github.com/zellij-org/zellij/pull/6159)
 
 ## [0.46.1] - 2026-11-24
 * fix: "Show inbox" opens the inbox even when it's empty (https://github.com/zellij-org/zellij/pull/5869)
