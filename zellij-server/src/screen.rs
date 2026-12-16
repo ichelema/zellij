@@ -4197,8 +4197,15 @@ impl Screen {
                         crate::host_query::HostQuery::PaletteRegisters { registers } => {
                             self.complete_palette_reply(registers, reply_bytes)
                         },
-                        _ if reply_bytes.is_empty() => self.synthesize_cached_reply(&query),
-                        _ => reply_bytes,
+                        _ => {
+                            if let Some(pane_reply) = query.pane_reply_bytes() {
+                                pane_reply
+                            } else if reply_bytes.is_empty() {
+                                self.synthesize_cached_reply(&query)
+                            } else {
+                                reply_bytes
+                            }
+                        },
                     };
                     // Route via Tab so the reply lands on the pane in
                     // the correct stream position and any PTY input
@@ -5862,7 +5869,9 @@ impl Screen {
                     Vec::new()
                 }
             },
-            HostQuery::PaletteRegister { index, terminator } => {
+            HostQuery::PaletteRegister {
+                index, terminator, ..
+            } => {
                 let codes = self.terminal_emulator_color_codes.borrow();
                 if let Some(color) = codes.get(&(*index as usize)) {
                     let mut out = format!("\x1b]4;{};{}", index, color).into_bytes();
