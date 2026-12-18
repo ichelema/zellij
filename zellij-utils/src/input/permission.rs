@@ -1,14 +1,11 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File},
     io::Write,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::{consts::ZELLIJ_PLUGIN_PERMISSIONS_CACHE, data::PermissionType};
-
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub type GrantedPermission = HashMap<String, Vec<PermissionType>>;
 
@@ -19,8 +16,17 @@ pub struct PermissionCache {
 }
 
 impl PermissionCache {
-    pub fn cache(&mut self, plugin_name: String, permissions: Vec<PermissionType>) {
-        self.granted.insert(plugin_name, permissions);
+    /// Adds the permissions to the plugin's cached grant, and returns whether that changed the cache.
+    pub fn cache(&mut self, plugin_name: String, permissions: Vec<PermissionType>) -> bool {
+        let mut added = !self.granted.contains_key(&plugin_name);
+        let cached = self.granted.entry(plugin_name).or_default();
+        for permission in permissions {
+            if !cached.contains(&permission) {
+                cached.push(permission);
+                added = true;
+            }
+        }
+        added
     }
 
     pub fn get_permissions(&self, plugin_name: String) -> Option<&Vec<PermissionType>> {
@@ -62,53 +68,144 @@ impl PermissionCache {
         }
     }
 
+    /// Replaces the file in one step, so a plugin loading meanwhile never reads it half written.
     pub fn write_to_file(&self) -> std::io::Result<()> {
-        // Plugin threads read this file concurrently (`from_path_or_default`): truncating it
-        // in place let them see an empty cache and ask for permissions that were already
-        // granted. So skip unchanged grants and otherwise replace the file atomically.
-        // The file may be a symlink (eg. managed by home-manager): replace what it points to,
-        // not the link itself.
-        let target = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-        let unchanged = fs::read_to_string(&target)
-            .ok()
-            .and_then(|existing| PermissionCache::from_string(existing).ok())
-            .is_some_and(|existing| same_grants(&existing, &self.granted));
-        if unchanged {
-            return Ok(());
-        }
-        let content = PermissionCache::to_string(&self.granted);
-        let mut temp_file_name = target.file_name().unwrap_or_default().to_os_string();
-        temp_file_name.push(format!(
-            ".{}.{}.tmp",
-            std::process::id(),
-            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let temp_path = target.with_file_name(temp_file_name);
-        let result = (|| {
-            let mut f = File::create(&temp_path)?;
-            write!(f, "{}", content)?;
-            f.sync_all()?;
-            fs::rename(&temp_path, &target)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp_path);
-        }
-        result
+        let file_name = self
+            .path
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("the permission cache path has no file name"))?
+            .to_string_lossy();
+        let temporary =
+            self.path
+                .with_file_name(format!(".{}.{}.tmp", file_name, std::process::id()));
+        let replace = || {
+            {
+                let mut f = File::create(&temporary)?;
+                write!(f, "{}", PermissionCache::to_string(&self.granted))?;
+                f.sync_all()?;
+            }
+            fs::rename(&temporary, &self.path)
+        };
+        replace().inspect_err(|_| {
+            let _ = fs::remove_file(&temporary);
+        })
     }
 }
 
-/// Whether two caches grant the same permissions to the same plugins, in whatever order.
-fn same_grants(a: &GrantedPermission, b: &GrantedPermission) -> bool {
-    let as_sets = |granted: &GrantedPermission| -> HashMap<String, HashSet<PermissionType>> {
-        granted
-            .iter()
-            .map(|(plugin, permissions)| (plugin.clone(), permissions.iter().cloned().collect()))
-            .collect()
-    };
-    as_sets(a) == as_sets(b)
-}
-
-// The unit test location.
 #[cfg(test)]
-#[path = "./unit/permission_test.rs"]
-mod permission_test;
+mod tests {
+    use super::*;
+
+    fn cache_at(path: &std::path::Path) -> PermissionCache {
+        PermissionCache::from_path_or_default(Some(path.to_path_buf()))
+    }
+
+    #[test]
+    fn caching_adds_to_the_plugins_grant_and_reports_whether_it_grew() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = cache_at(&dir.path().join("permissions.kdl"));
+        let plugin = || "plugin".to_owned();
+        assert!(cache.cache(plugin(), vec![PermissionType::ReadApplicationState]));
+        assert!(cache.cache(
+            plugin(),
+            vec![PermissionType::RunCommands, PermissionType::RunCommands]
+        ));
+        assert!(!cache.cache(
+            plugin(),
+            vec![
+                PermissionType::RunCommands,
+                PermissionType::ReadApplicationState
+            ]
+        ));
+        assert!(!cache.cache(plugin(), vec![PermissionType::ReadApplicationState]));
+        assert_eq!(
+            cache.get_permissions(plugin()),
+            Some(&vec![
+                PermissionType::ReadApplicationState,
+                PermissionType::RunCommands
+            ])
+        );
+
+        assert!(cache.cache(
+            "other plugin".to_owned(),
+            vec![PermissionType::WriteToStdin]
+        ));
+        assert!(!cache.check_permissions(
+            "other plugin".to_owned(),
+            &vec![PermissionType::RunCommands]
+        ));
+        assert_eq!(cache.get_permissions(plugin()).map(Vec::len), Some(2));
+
+        assert!(cache.cache("empty plugin".to_owned(), vec![]));
+        assert!(!cache.cache("empty plugin".to_owned(), vec![]));
+        assert!(cache.check_permissions("empty plugin".to_owned(), &vec![]));
+    }
+
+    #[test]
+    fn writing_the_cache_replaces_the_file_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("permissions.kdl");
+        fs::write(&path, "stale").unwrap();
+        let mut cache = cache_at(&path);
+        cache.cache("plugin".to_owned(), vec![PermissionType::RunCommands]);
+        cache.write_to_file().unwrap();
+
+        let read_back = cache_at(&path);
+        assert!(
+            read_back.check_permissions("plugin".to_owned(), &vec![PermissionType::RunCommands])
+        );
+        let files: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(
+            files.len(),
+            1,
+            "only the cache itself is left in the folder"
+        );
+    }
+
+    #[test]
+    fn a_reader_never_sees_the_cache_empty_while_it_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("permissions.kdl");
+        let mut cache = cache_at(&path);
+        cache.cache("plugin".to_owned(), vec![PermissionType::RunCommands]);
+        cache.write_to_file().unwrap();
+
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let writer_start = start.clone();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let cache = cache_at(&writer_path);
+            writer_start.wait();
+            for _ in 0..500 {
+                cache.write_to_file().unwrap();
+            }
+        });
+        start.wait();
+        loop {
+            assert!(
+                cache_at(&path)
+                    .check_permissions("plugin".to_owned(), &vec![PermissionType::RunCommands]),
+                "a read during a rewrite lost the cached grant"
+            );
+            if writer.is_finished() {
+                break;
+            }
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_cache_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("permissions.kdl");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), "").unwrap();
+        let mut cache = cache_at(&path);
+        cache.cache("plugin".to_owned(), vec![PermissionType::RunCommands]);
+
+        assert!(cache.write_to_file().is_err());
+        let files: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(files.len(), 1, "the temporary file was removed");
+        assert!(path.join("keep").exists());
+    }
+}
