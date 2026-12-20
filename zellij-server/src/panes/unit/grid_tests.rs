@@ -2754,6 +2754,63 @@ pub fn scroll_up_increase_width_and_scroll_down() {
 }
 
 #[test]
+pub fn scroll_up_increase_height_and_reset_viewport() {
+    // Growing beyond available scrollback leaves the viewport shorter than the pane.
+    // Resetting must still reach the bottom.
+    let mut vte_parser = vt_parser::Parser::new();
+    let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
+    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
+    let debug = false;
+    let arrow_fonts = true;
+    let styled_underlines = true;
+    let osc8_hyperlinks = true;
+    let explicitly_disable_kitty_keyboard_protocol = false;
+    let mut grid = Grid::new(
+        10,
+        50,
+        Rc::new(RefCell::new(Palette::default())),
+        terminal_emulator_color_codes,
+        Rc::new(RefCell::new(LinkHandler::new())),
+        Rc::new(RefCell::new(None)),
+        sixel_image_store,
+        Rc::new(RefCell::new(KittyImageStore::default())),
+        Style::default(),
+        debug,
+        arrow_fonts,
+        styled_underlines,
+        osc8_hyperlinks,
+        explicitly_disable_kitty_keyboard_protocol,
+    );
+    let content: Vec<String> = (1..=11).map(|i| format!("line {i}")).collect();
+    vte_parser.feed(&mut grid, content.join("\r\n").as_bytes());
+    // save the cursor at the end of "line 11", then park it at the start of "line 6"
+    vte_parser.feed(&mut grid, b"\x1b7\x1b[5;1H");
+    grid.scroll_up_one_line();
+    assert!(grid.is_scrolled);
+    grid.change_size(15, 50);
+    grid.reset_viewport();
+    assert!(!grid.is_scrolled);
+    vte_parser.feed(&mut grid, b"L\x1b8 end");
+    assert_snapshot!(format!("{:?}", grid));
+}
+
+#[test]
+pub fn scroll_up_line_feed_below_scroll_region_and_reset_viewport() {
+    // A line feed on the last row below the scroll region appends a viewport row.
+    // While scrolled, this makes the viewport taller than the pane; resetting must recover.
+    let content: Vec<String> = (1..=21).map(|i| format!("line {i}")).collect();
+    let mut grid = create_grid_with_content(&content.join("\r\n"));
+    let mut vte_parser = vt_parser::Parser::new();
+    grid.scroll_up_one_line();
+    assert!(grid.is_scrolled);
+    vte_parser.feed(&mut grid, b"\x1b[1;5r\x1b[20;1H\n");
+    assert!(grid.viewport.len() > grid.height);
+    grid.reset_viewport();
+    assert!(!grid.is_scrolled);
+    assert!(grid.viewport.len() <= grid.height);
+}
+
+#[test]
 fn saved_cursor_across_resize() {
     let mut vte_parser = vt_parser::Parser::new();
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
@@ -11923,4 +11980,58 @@ pub fn diagnostics_count_lines_discarded_at_the_scrollback_limit() {
     let diagnostics = grid.diagnostics();
     assert_eq!(diagnostics.scrollback_lines, 10_000);
     assert_eq!(diagnostics.lines_discarded, 6);
+}
+
+#[test]
+fn overlapping_sixel_images_are_drawn_oldest_first() {
+    // The newest image must be written last, so that it ends up on top where images overlap.
+    // The order used to depend on a HashMap, which is different for every grid, so check many.
+    let sixel_image = |height_in_rows: usize| {
+        // 24 pixels wide, 21 pixels (one cell) per row
+        let bands = (height_in_rows * 21).div_ceil(6);
+        format!(
+            "\u{1b}Pq\"1;1;24;{}#0;2;100;0;0{}\u{1b}\\",
+            height_in_rows * 21,
+            "#0!24~-".repeat(bands)
+        )
+    };
+    for _ in 0..50 {
+        let mut vte_parser = vt_parser::Parser::new();
+        let mut grid = Grid::new(
+            10,
+            20,
+            Rc::new(RefCell::new(Palette::default())),
+            Rc::new(RefCell::new(HashMap::new())),
+            Rc::new(RefCell::new(LinkHandler::new())),
+            Rc::new(RefCell::new(Some(SizeInPixels {
+                width: 8,
+                height: 21,
+            }))),
+            Rc::new(RefCell::new(SixelImageStore::default())),
+            Rc::new(RefCell::new(KittyImageStore::default())),
+            Style::default(),
+            false,
+            true,
+            true,
+            true,
+            false,
+        );
+        // three images, each one row lower than the last, so that they overlap
+        for row in 3..6 {
+            vte_parser.feed(&mut grid, format!("\u{1b}[{row};1H").as_bytes());
+            vte_parser.feed(&mut grid, sixel_image(3).as_bytes());
+        }
+        let changed_rows = HashMap::from([(0, 10)]);
+        let chunks = grid
+            .sixel_grid
+            .changed_sixel_chunks_in_viewport(changed_rows, 0, 20, 0, 0);
+        let image_ids: Vec<usize> = chunks.iter().map(|chunk| chunk.sixel_image_id).collect();
+        assert!(
+            image_ids.len() >= 3,
+            "expected all images, got {image_ids:?}"
+        );
+        let mut sorted = image_ids.clone();
+        sorted.sort();
+        assert_eq!(image_ids, sorted, "images must be drawn oldest first");
+    }
 }
